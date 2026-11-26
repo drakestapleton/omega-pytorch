@@ -1,0 +1,15 @@
+build/
+work/
+dist/
+*.so
+*.so.*
+*.a
+*.o
+*.bin
+*.frame
+*.egp2
+*.egp3
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/

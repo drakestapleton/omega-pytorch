@@ -1,0 +1,690 @@
+note SPDX-License-Identifier: Apache-2.0
+note om/torch_omega_unit.om: Pure seeded OM-2 function-mode ABI v2 unit
+note for the zero-touch PyTorch optimizer plugin (torch.compile backend="omega").
+note
+note Exports (bound via bridge/native.om as omega2_<name>):
+note   1. torch_egp3_verify    : Standalone EGP3 structural fusion proof checker
+note                             (all 18 algebraic/FMA rules + union-find root connectivity).
+note   2. torch_arboris_observe: Zero-drift online Space-Saving MoE / layer-activation
+note                             co-activation table update (caller-owned uint32 table).
+note   3. torch_arboris_predict: Pure read-only MoE / layer-activation next-step predictor
+note                             (view-only table, isolated out uint 16 buffer).
+note   4. torch_workspace_plan : Static zero-OOM workspace admission & memory-budget planner
+note                             with RM2 requires/ensures contracts (Trap 9 on refusal).
+note   5. torch_omega_ident    : Byte-traceable ABI v2 capability metadata output.
+om2
+
+const PT_MAGIC ulong 0x4f4d505430303032
+const PT_ABI_VER ulong 2
+const PT_PROFILE ulong 2
+const PT_CAPS ulong 7
+const PT_EGP3_RULES ulong 18
+const PT_EXPORT_COUNT ulong 5
+const PT_NONE uint 0xffffffff
+const PT_MAX_TENSORS ulong 1024
+const PT_MAX_NUMEL ulong 1099511627776
+
+note ---- 1. Standalone EGP3 Fusion Rewrite Proof Checker (Rules 1..18 + UF Connectivity) ----
+note Binary wire layout:
+note   [0..3]   magic "EGP3" (69, 71, 80, 51)
+note   [4..7]   u32 LE cert_count (must be 1)
+note   [8..11]  u32 LE fn_idx
+note   [12..15] u32 LE blk_idx
+note   [16..19] u32 LE width_bits (32 or 64)
+note   [20..23] u32 LE node_count (N, 1..4096)
+note   [24..27] u32 LE root_before (< N)
+note   [28..31] u32 LE root_after (< N)
+note   [32..35] u32 LE trace_count (T, 0..8192)
+note   N * 32B nodes: (op, a, b, c, val_lo, val_hi, width, flags) u32 LE
+note     Opcodes: 1=CONST 2=SSA_VAL 3=ADD 4=SUB 5=MUL 6=FMA 7=SHL 8=SHR 9=AND 10=OR 11=XOR
+note   T * 12B trace steps: (rule_id, lhs_node, rhs_node) u32 LE
+note Returns 0 on PASS, nonzero fail-closed refusal code 1..11:
+note   1=too short, 2=bad magic, 3=bad cert_count, 4=bad header bounds, 5=length mismatch,
+note   6=trace node OOB, 7=invalid rule_id, 8=rule structural mismatch,
+note   9=invalid node opcode/width, 10=DAG cycle/OOB child, 11=disconnected roots.
+
+fn pt_rdu32 cert view uchar * off ulong to ulong
+b0 = ulong get cert off
+b1 = shl ulong get cert add off 1 8
+b2 = shl ulong get cert add off 2 16
+b3 = shl ulong get cert add off 3 24
+ret or or b0 b1 or b2 b3
+end
+
+fn pt_node_field cert view uchar * idx ulong fld ulong to ulong
+ret pt_rdu32 cert add 36 add mul idx 32 mul fld 4
+end
+
+fn pt_uf_find par edit ulong 4096 x ulong to ulong
+r = x
+while ne get par r r bound 4097
+p = get par r
+put par r get par p
+r = get par r
+end
+ret r
+end
+
+fn pt_uf_union par edit ulong 4096 a ulong b ulong to void
+ra = pt_uf_find par a
+rb = pt_uf_find par b
+if ne ra rb
+put par ra rb
+end
+end
+
+fn pt_uf_eq par edit ulong 4096 a ulong b ulong to bool
+ret eq pt_uf_find par a pt_uf_find par b
+end
+
+fn pt_mask_w v ulong wb ulong to ulong
+if eq wb 32
+ret and v 4294967295
+end
+ret v
+end
+
+fn pt_node_val cert view uchar * idx ulong to ulong
+lo = pt_node_field cert idx 4
+hi = pt_node_field cert idx 5
+ret or lo shl hi 32
+end
+
+fn pt_is_const cert view uchar * idx ulong want ulong to bool
+if ne pt_node_field cert idx 0 1
+ret false
+end
+wb = pt_rdu32 cert 16
+ret eq pt_mask_w pt_node_val cert idx wb pt_mask_w want wb
+end
+
+fn pt_chk_bin_id cert view uchar * par edit ulong 4096 lhs ulong rhs ulong op_c ulong to bool
+wop = shr op_c 8
+wc = and op_c 255
+if ne pt_node_field cert lhs 0 wop
+ret false
+end
+if not pt_is_const cert pt_node_field cert lhs 2 wc
+ret false
+end
+ret pt_uf_eq par pt_node_field cert lhs 1 rhs
+end
+
+fn pt_chk_comm cert view uchar * par edit ulong 4096 lhs ulong rhs ulong wop ulong to bool
+if ne pt_node_field cert lhs 0 wop
+ret false
+end
+if ne pt_node_field cert rhs 0 wop
+ret false
+end
+if not pt_uf_eq par pt_node_field cert lhs 1 pt_node_field cert rhs 2
+ret false
+end
+ret pt_uf_eq par pt_node_field cert lhs 2 pt_node_field cert rhs 1
+end
+
+fn pt_chk_assoc cert view uchar * par edit ulong 4096 lhs ulong rhs ulong wop ulong to bool
+if ne pt_node_field cert lhs 0 wop
+ret false
+end
+if ne pt_node_field cert rhs 0 wop
+ret false
+end
+la = pt_node_field cert lhs 1
+rb = pt_node_field cert rhs 2
+if or ne pt_node_field cert la 0 wop ne pt_node_field cert rb 0 wop
+ret false
+end
+if not pt_uf_eq par pt_node_field cert la 1 pt_node_field cert rhs 1
+ret false
+end
+if not pt_uf_eq par pt_node_field cert la 2 pt_node_field cert rb 1
+ret false
+end
+ret pt_uf_eq par pt_node_field cert lhs 2 pt_node_field cert rb 2
+end
+
+fn pt_chk_self_zero cert view uchar * par edit ulong 4096 lhs ulong rhs ulong wop ulong to bool
+if ne pt_node_field cert lhs 0 wop
+ret false
+end
+if not pt_uf_eq par pt_node_field cert lhs 1 pt_node_field cert lhs 2
+ret false
+end
+ret pt_is_const cert rhs 0
+end
+
+fn pt_chk_fma cert view uchar * par edit ulong 4096 lhs ulong rhs ulong comm ulong to bool
+if or ne pt_node_field cert lhs 0 3 ne pt_node_field cert rhs 0 6
+ret false
+end
+mf = ulong 1
+cf = ulong 2
+if ne comm 0
+mf = 2
+cf = 1
+end
+mn = pt_node_field cert lhs mf
+if ne pt_node_field cert mn 0 5
+ret false
+end
+if not pt_uf_eq par pt_node_field cert mn 1 pt_node_field cert rhs 1
+ret false
+end
+if not pt_uf_eq par pt_node_field cert mn 2 pt_node_field cert rhs 2
+ret false
+end
+ret pt_uf_eq par pt_node_field cert lhs cf pt_node_field cert rhs 3
+end
+
+fn pt_chk_r18 cert view uchar * par edit ulong 4096 lhs ulong rhs ulong to bool
+if or ne pt_node_field cert lhs 0 5 ne pt_node_field cert rhs 0 7
+ret false
+end
+if not pt_uf_eq par pt_node_field cert lhs 1 pt_node_field cert rhs 1
+ret false
+end
+kn = pt_node_field cert rhs 2
+if ne pt_node_field cert kn 0 1
+ret false
+end
+k = pt_node_val cert kn
+if ge k pt_rdu32 cert 16
+ret false
+end
+ret pt_is_const cert pt_node_field cert lhs 2 shl ulong 1 k
+end
+
+fn pt_chk_rule_lo cert view uchar * par edit ulong 4096 rule ulong lhs ulong rhs ulong to ulong
+if eq rule 1
+if pt_chk_fma cert par lhs rhs 0
+ret 0
+end
+ret 8
+end
+if eq rule 2
+if pt_chk_fma cert par lhs rhs 1
+ret 0
+end
+ret 8
+end
+if eq rule 3
+if pt_chk_bin_id cert par lhs rhs 768
+ret 0
+end
+ret 8
+end
+if eq rule 4
+if ne pt_node_field cert lhs 0 3
+ret 8
+end
+if not pt_is_const cert pt_node_field cert lhs 1 0
+ret 8
+end
+if pt_uf_eq par pt_node_field cert lhs 2 rhs
+ret 0
+end
+ret 8
+end
+if eq rule 5
+if pt_chk_bin_id cert par lhs rhs 1281
+ret 0
+end
+ret 8
+end
+if eq rule 6
+if ne pt_node_field cert lhs 0 5
+ret 8
+end
+if not pt_is_const cert pt_node_field cert lhs 2 0
+ret 8
+end
+if pt_is_const cert rhs 0
+ret 0
+end
+ret 8
+end
+if eq rule 7
+if pt_chk_comm cert par lhs rhs 3
+ret 0
+end
+ret 8
+end
+if eq rule 8
+if pt_chk_comm cert par lhs rhs 5
+ret 0
+end
+ret 8
+end
+if eq rule 9
+if pt_chk_assoc cert par lhs rhs 3
+ret 0
+end
+ret 8
+end
+ret 7
+end
+
+fn pt_chk_rule_hi cert view uchar * par edit ulong 4096 rule ulong lhs ulong rhs ulong to ulong
+if eq rule 10
+if pt_chk_assoc cert par lhs rhs 5
+ret 0
+end
+ret 8
+end
+if eq rule 11
+if ne pt_node_field cert lhs 0 9
+ret 8
+end
+if not pt_uf_eq par pt_node_field cert lhs 1 pt_node_field cert lhs 2
+ret 8
+end
+if pt_uf_eq par pt_node_field cert lhs 1 rhs
+ret 0
+end
+ret 8
+end
+if eq rule 12
+if or ne pt_node_field cert lhs 0 6 ne pt_node_field cert rhs 0 5
+ret 8
+end
+if not pt_is_const cert pt_node_field cert lhs 3 0
+ret 8
+end
+if not pt_uf_eq par pt_node_field cert lhs 1 pt_node_field cert rhs 1
+ret 8
+end
+if pt_uf_eq par pt_node_field cert lhs 2 pt_node_field cert rhs 2
+ret 0
+end
+ret 8
+end
+if eq rule 13
+if pt_chk_bin_id cert par lhs rhs 1024
+ret 0
+end
+ret 8
+end
+if eq rule 14
+if pt_chk_self_zero cert par lhs rhs 4
+ret 0
+end
+ret 8
+end
+if eq rule 15
+if pt_chk_self_zero cert par lhs rhs 11
+ret 0
+end
+ret 8
+end
+if eq rule 16
+if pt_chk_bin_id cert par lhs rhs 2560
+ret 0
+end
+ret 8
+end
+if eq rule 17
+if pt_chk_bin_id cert par lhs rhs 1792
+ret 0
+end
+ret 8
+end
+if eq rule 18
+if pt_chk_r18 cert par lhs rhs
+ret 0
+end
+ret 8
+end
+ret 7
+end
+
+fn pt_check_egp3_rule cert view uchar * par edit ulong 4096 rule ulong lhs ulong rhs ulong to ulong
+nc = pt_rdu32 cert 20
+if or ge lhs nc ge rhs nc
+ret 6
+end
+if or eq rule 0 gt rule 18
+ret 7
+end
+if le rule 9
+ret pt_chk_rule_lo cert par rule lhs rhs
+end
+ret pt_chk_rule_hi cert par rule lhs rhs
+end
+
+fn pt_check_egp3_nodes cert view uchar * nc ulong to ulong
+wb = pt_rdu32 cert 16
+for i ulong nc bound 4097
+op = pt_node_field cert i 0
+if or eq op 0 gt op 11
+ret 9
+end
+if ne pt_node_field cert i 6 wb
+ret 9
+end
+if gt op 2
+if ge pt_node_field cert i 1 i
+ret 10
+end
+if ge pt_node_field cert i 2 i
+ret 10
+end
+if eq op 6
+if ge pt_node_field cert i 3 i
+ret 10
+end
+end
+end
+end
+ret 0
+end
+
+export fn torch_egp3_verify cert view uchar * to ulong
+if lt len cert 36
+ret 1
+end
+if or ne get cert 0 69 ne get cert 1 71
+ret 2
+end
+if or ne get cert 2 80 ne get cert 3 51
+ret 2
+end
+if ne pt_rdu32 cert 4 1
+ret 3
+end
+if and ne pt_rdu32 cert 16 32 ne pt_rdu32 cert 16 64
+ret 4
+end
+nc = pt_rdu32 cert 20
+if or eq nc 0 gt nc 4096
+ret 4
+end
+if or ge pt_rdu32 cert 24 nc ge pt_rdu32 cert 28 nc
+ret 4
+end
+tc = pt_rdu32 cert 32
+if gt tc 8192
+ret 4
+end
+if ne len cert add 36 add mul nc 32 mul tc 12
+ret 5
+end
+rc = pt_check_egp3_nodes cert nc
+if ne rc 0
+ret rc
+end
+par = new ulong 4096 0
+for i ulong nc bound 4097
+put par i i
+end
+toff = add 36 mul nc 32
+for t ulong tc bound 8193
+so = add toff mul t 12
+rl = pt_rdu32 cert so
+lh = pt_rdu32 cert add so 4
+rh = pt_rdu32 cert add so 8
+rc2 = pt_check_egp3_rule cert par rl lh rh
+if ne rc2 0
+ret rc2
+end
+pt_uf_union par lh rh
+end
+if not pt_uf_eq par pt_rdu32 cert 24 pt_rdu32 cert 28
+ret 11
+end
+ret 0
+end
+
+note ---- 2. Live Arboris Zero-Drift MoE / Layer-Activation Prefetcher ----
+note cfg[0]=n_exp (1..65535), cfg[1]=n_slots (1..64), cfg[2]=top_k_pred (1..16), cfg[3]=decay_at (>=2)
+note Table word packing: (count << 16) | target_eid in uint.
+
+fn pt_pack_edge cnt ulong tgt ulong to uint
+ret or shl uint cnt 16 uint tgt
+end
+
+fn pt_halve_row table edit uint * base ulong n_slots ulong to void
+for h ulong n_slots bound 65
+idx = add base h
+e = get table idx
+c = ulong shr e 16
+if gt c 1
+put table idx pt_pack_edge shr c 1 ulong and e 65535
+else
+put table idx 0
+end
+end
+end
+
+fn pt_insert_edge table edit uint * base ulong n_slots ulong tgt ulong decay_at ulong to void
+empty_i = n_slots
+min_i = ulong 0
+min_c = ulong 0xffffffff
+for h ulong n_slots bound 65
+e = get table add base h
+c = ulong shr e 16
+if eq c 0
+if eq empty_i n_slots
+empty_i = h
+end
+else
+if eq ulong and e 65535 tgt
+nc = add c 1
+put table add base h pt_pack_edge nc tgt
+if ge nc decay_at
+pt_halve_row table base n_slots
+end
+ret
+end
+if lt c min_c
+min_c = c
+min_i = h
+end
+end
+end
+if lt empty_i n_slots
+put table add base empty_i pt_pack_edge 1 tgt
+ret
+end
+nc = add min_c 1
+put table add base min_i pt_pack_edge nc tgt
+if ge nc decay_at
+pt_halve_row table base n_slots
+end
+end
+
+export fn torch_arboris_observe table edit uint * cfg view ulong 4 prev_eid ulong cur_ids view uint * to ulong
+requires gt get cfg 0 0
+requires le get cfg 0 65535
+requires gt get cfg 1 0
+requires le get cfg 1 64
+requires ge get cfg 3 2
+requires lt prev_eid get cfg 0
+requires ge len table mul get cfg 0 get cfg 1
+n_exp = get cfg 0
+n_slots = get cfg 1
+decay_at = get cfg 3
+base = mul prev_eid n_slots
+updated = ulong 0
+for j ulong len cur_ids bound 256
+tgt = ulong get cur_ids j
+if lt tgt n_exp
+pt_insert_edge table base n_slots tgt decay_at
+updated = add updated 1
+end
+end
+ret updated
+end
+
+fn pt_cand_add cand edit ulong 33 tgt ulong sc ulong to void
+n = get cand 32
+for k ulong n bound 17
+if eq get cand k tgt
+put cand add 16 k add get cand add 16 k sc
+ret
+end
+end
+if lt n 16
+put cand n tgt
+put cand add 16 n sc
+put cand 32 add n 1
+ret
+end
+min_k = ulong 0
+for k ulong 16
+if lt get cand add 16 k get cand add 16 min_k
+min_k = k
+end
+end
+if gt sc get cand add 16 min_k
+put cand min_k tgt
+put cand add 16 min_k sc
+end
+end
+
+fn pt_scan_row table view uint * cfg view ulong 4 src ulong cand edit ulong 33 to void
+if ge src get cfg 0
+ret
+end
+base = mul src get cfg 1
+for h ulong get cfg 1 bound 65
+e = get table add base h
+c = ulong shr e 16
+if gt c 0
+tgt = ulong and e 65535
+if lt tgt get cfg 0
+pt_cand_add cand tgt c
+end
+end
+end
+end
+
+fn pt_cand_select cand edit ulong 33 want ulong pred edit uint 16 to ulong
+n = get cand 32
+out_n = n
+if gt out_n want
+out_n = want
+end
+for p ulong out_n bound 17
+best = ulong 0
+best_sc = ulong 0
+for k ulong n bound 17
+sc = get cand add 16 k
+if gt sc best_sc
+best_sc = sc
+best = k
+end
+end
+if eq best_sc 0
+ret p
+end
+put pred p uint get cand best
+put cand add 16 best 0
+end
+ret out_n
+end
+
+export fn torch_arboris_predict table view uint * cfg view ulong 4 cur_ids view uint * pred out uint 16 to ulong
+requires gt get cfg 0 0
+requires le get cfg 0 65535
+requires gt get cfg 1 0
+requires le get cfg 1 64
+requires gt get cfg 2 0
+requires le get cfg 2 16
+requires ge len table mul get cfg 0 get cfg 1
+cand = new ulong 33 0
+for i ulong len cur_ids bound 256
+pt_scan_row table cfg ulong get cur_ids i cand
+end
+for p ulong 16
+put pred p PT_NONE
+end
+ret pt_cand_select cand get cfg 2 pred
+end
+
+note ---- 3. Static Zero-OOM Workspace Admission & Memory-Budget Planner ----
+note Each tensor i occupies 4 ulong words in shapes[4*i .. 4*i+4):
+note   +0: numel       (1 .. PT_MAX_NUMEL)
+note   +1: elem_bytes  (1, 2, 4, or 8)
+note   +2: align_bytes (16, 32, 64, 128, or 256)
+note   +3: flags       (bit0=persistent, bit1=scratch, bit2=output; valid mask 0..7)
+note Writes plan[0..3]: [total_bytes, scratch_bytes, headroom_bytes, n_tensors].
+note Refuses invalid shapes or total_bytes > budget_bytes via RM2 Trap 9 (out plan untouched).
+
+fn pt_valid_eb eb ulong to bool
+if or eq eb 1 eq eb 2
+ret true
+end
+ret or eq eb 4 eq eb 8
+end
+
+fn pt_valid_align al ulong to bool
+if or eq al 16 or eq al 32 eq al 64
+ret true
+end
+ret or eq al 128 eq al 256
+end
+
+fn pt_tensor_aligned shapes view ulong * base ulong to ulong
+numel = get shapes base
+eb = get shapes add base 1
+al = get shapes add base 2
+fl = get shapes add base 3
+if or eq numel 0 gt numel PT_MAX_NUMEL
+trap 9
+end
+if not pt_valid_eb eb
+trap 9
+end
+if not pt_valid_align al
+trap 9
+end
+if gt fl 7
+trap 9
+end
+raw = mul numel eb
+r = rem raw al
+if ne r 0
+ret add raw sub al r
+end
+ret raw
+end
+
+export fn torch_workspace_plan shapes view ulong * n_tensors ulong budget_bytes ulong plan out ulong 4 to ulong
+requires gt n_tensors 0
+requires le n_tensors PT_MAX_TENSORS
+requires gt budget_bytes 0
+requires ge len shapes mul n_tensors 4
+ensures gt result 0
+ensures le result budget_bytes
+total = ulong 0
+scratch = ulong 0
+for i ulong n_tensors bound 1025
+base = mul i 4
+aligned = pt_tensor_aligned shapes base
+total = add total aligned
+if ne and get shapes add base 3 2 0
+scratch = add scratch aligned
+end
+if gt total budget_bytes
+trap 9
+end
+end
+put plan 0 total
+put plan 1 scratch
+put plan 2 sub budget_bytes total
+put plan 3 n_tensors
+ret total
+end
+
+note ---- 4. Byte-Traceable Plugin Capability Metadata ----
+
+export fn torch_omega_ident meta out ulong 6 to ulong
+put meta 0 PT_MAGIC
+put meta 1 PT_ABI_VER
+put meta 2 PT_PROFILE
+put meta 3 PT_CAPS
+put meta 4 PT_EGP3_RULES
+put meta 5 PT_EXPORT_COUNT
+ret PT_MAGIC
+end
