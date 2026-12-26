@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: MIT
 """Live ctypes + backend verification suite for omega-pytorch."""
 
 from __future__ import annotations

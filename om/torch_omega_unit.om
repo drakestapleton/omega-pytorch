@@ -1,4 +1,4 @@
-note SPDX-License-Identifier: Apache-2.0
+note SPDX-License-Identifier: MIT
 note om/torch_omega_unit.om: Pure seeded OM-2 function-mode ABI v2 unit
 note for the zero-touch PyTorch optimizer plugin (torch.compile backend="omega").
 note

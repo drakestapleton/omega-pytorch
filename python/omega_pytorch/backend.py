@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: MIT
 """PyTorch torch.compile(backend="omega") backend and lightweight FX-compatible IR pass.
 
 Validates FMA / linear fusion rewrites via the pure-Omega Helix EGP3 proof checker

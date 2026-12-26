@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Apache-2.0
+/* SPDX-License-Identifier: MIT
  * adapter/test_pytorch_bridge.c
  *
  * Native C ABI v2 qualification test for libomega_pytorch.so:

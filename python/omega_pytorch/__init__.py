@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: MIT
 """omega_pytorch: Zero-touch PyTorch optimizer plugin backed by OM-2 ABI v2."""
 
 from .arboris import ArborisMoEPrefetcher

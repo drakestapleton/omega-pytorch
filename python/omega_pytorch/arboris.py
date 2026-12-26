@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: MIT
 """Live Arboris zero-drift MoE / layer-activation prefetcher hook for PyTorch."""
 
 from __future__ import annotations

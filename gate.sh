@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: MIT
 # gate.sh: Fail-closed end-to-end verification gate for omega-pytorch.
 # Auto-detects host architecture (x86_64 vs aarch64), pins omc & vendored pure-Omega
 # sources against OMEGA_CORE.lock, verifies 2x deterministic compilation for BOTH

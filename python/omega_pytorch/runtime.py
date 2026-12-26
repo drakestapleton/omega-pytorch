@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: MIT
 """Low-level ctypes ABI v2 runtime loader and typed wrappers for libomega_pytorch.so.
 
 Importing this module loads the compiled ``libomega_pytorch.so`` shared object and
